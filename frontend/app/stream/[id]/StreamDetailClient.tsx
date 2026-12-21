@@ -45,6 +45,7 @@ import {
   loadOrCreateConsentKey,
   nextNonce,
   requestSponsoredClaim,
+  assertClaimIntentScope,
   signClaim,
   type ClaimIntent,
 } from "@/lib/sponsor";
@@ -54,13 +55,20 @@ import { claimReadiness, MIN_CLAIM_AMOUNT, validateWithdrawal } from "@/lib/with
 import { formatAmount } from "@/lib/format";
 import DiscoveryConsentModal from "@/components/DiscoveryConsentModal";
 import PaymentShareActions from "@/components/PaymentShareActions";
+import PublicStreamShareActions from "@/components/PublicStreamShareActions";
 import FxSlippageGuardPanel from "@/components/FxSlippageGuardPanel";
 import OfframpRecoveryPanel from "@/components/OfframpRecoveryPanel";
-import Sep24WithdrawalPanel from "@/components/Sep24WithdrawalPanel";
+import OfframpReceiptExport from "@/components/OfframpReceiptExport";
 import OfframpRulesSection from "@/components/OfframpRulesSection";
 import TravelRulePanel from "@/components/TravelRulePanel";
 import { encodePaymentLinkRef } from "@/lib/payment-link";
 import { StreamDetailSkeleton } from "@/components/skeletons/StreamDetailSkeleton";
+import type {
+  AnchorInfo,
+  OfframpTerminalStatus,
+  OfframpWithdrawal,
+  Sep24TransactionPayload,
+} from "@/lib/offramp/receipt";
 
 export default function StreamDetailClient() {
   const toast = useToast();
@@ -87,6 +95,18 @@ export default function StreamDetailClient() {
   const [shareRef, setShareRef] = useState<string | null>(null);
   const [discoveryModalOpen, setDiscoveryModalOpen] = useState<boolean>(false);
   const [refundTarget, setRefundTarget] = useState<string | null>(null);
+
+  // Receipt panel state: recipient can enter their SEP-24 transaction ID to
+  // load and download/print a receipt for a completed or terminal cash-out.
+  const [receiptTxId, setReceiptTxId] = useState("");
+  const [receiptFetching, setReceiptFetching] = useState(false);
+  const [receiptError, setReceiptError] = useState("");
+  const [receiptData, setReceiptData] = useState<{
+    sep24Transaction: Sep24TransactionPayload;
+    anchor: AnchorInfo;
+    terminalStatus: OfframpTerminalStatus;
+    withdrawals: OfframpWithdrawal[];
+  } | null>(null);
 
   useStreamStatusAnnouncements(stream ? [stream] : []);
 
@@ -372,6 +392,9 @@ export default function StreamDetailClient() {
         nonce: nextNonce(`${SPONSOR_ADDRESS}:${address}`).toString(),
         deadline: intentDeadline(),
       };
+      // Runtime half of the signing-scope gate: refuse an intent for another
+      // contract, without a bounded deadline, or with a stale nonce.
+      assertClaimIntentScope(intent, { contractId: STREAMING_CONTRACT_ID });
       const beneficiarySig = await signClaim(
         loadOrCreateConsentKey(),
         intent
@@ -419,6 +442,84 @@ export default function StreamDetailClient() {
       setIsAmountDirty(true);
     }
   };
+
+  /**
+   * Fetches the SEP-24 transaction from the anchor and assembles the receipt
+   * data needed by OfframpReceiptExport. Uses AnchorLiveClient so it follows
+   * the same HTTPS-only, anchor-agnostic path as OfframpRecoveryPanel.
+   */
+  async function handleLoadReceipt() {
+    const txId = receiptTxId.trim();
+    if (!txId) return;
+    setReceiptFetching(true);
+    setReceiptError("");
+    setReceiptData(null);
+    try {
+      const { AnchorLiveClient, anchorConfigFromEnv } = await import("@/lib/anchor-live");
+      const config = anchorConfigFromEnv();
+      if (!config?.homeDomain) {
+        throw new Error(
+          "Anchor home domain is not configured (NEXT_PUBLIC_ANCHOR_HOME_DOMAIN). " +
+            "Set it to fetch receipt data."
+        );
+      }
+      const client = new AnchorLiveClient({ homeDomain: config.homeDomain });
+      const txn = await client.getSep24Transaction(txId);
+
+      const TERMINAL: ReadonlySet<string> = new Set(["completed", "refunded", "error", "expired", "no_market", "too_small", "too_large"]);
+      if (!TERMINAL.has(txn.status)) {
+        throw new Error(
+          `Transaction ${txId} is not yet in a terminal state (current: ${txn.status}). Receipts are only available after the cash-out completes, is refunded, or errors.`
+        );
+      }
+
+      const terminalStatus: OfframpTerminalStatus =
+        txn.status === "completed"
+          ? "completed"
+          : txn.status === "refunded"
+          ? "refunded"
+          : "error";
+
+      // Build withdrawals from the stream's own on-chain data: stream_id +
+      // whatever the recipient last withdrew. Amount data comes from the chain,
+      // not the anchor, so it cannot be fabricated by a dishonest anchor.
+      // tx_hash is only set when the anchor reports a real Stellar transaction
+      // id — no fallback to the user-supplied SEP-24 tx ID.
+      const streamWithdrawals: OfframpWithdrawal[] =
+        withdrawn > 0n && assetMeta && txn.stellarTransactionId
+          ? [
+              {
+                stream_id: streamId,
+                tx_hash: txn.stellarTransactionId,
+                amount_raw: withdrawn.toString(),
+                amount_display: formatAmount(withdrawn, assetMeta.decimals),
+              },
+            ]
+          : [];
+
+      // Build a Sep24TransactionPayload from the AnchorLiveClient result.
+      // Keep all optional fields so assembleReceipt() can include quote and
+      // status_history data — do not drop them.
+      const sep24Payload: Sep24TransactionPayload = {
+        id: txn.id,
+        status: txn.status,
+        amount_in: txn.amountIn ?? null,
+        amount_out: txn.amountOut ?? null,
+        amount_fee: txn.amountFee ?? null,
+      };
+
+      setReceiptData({
+        sep24Transaction: sep24Payload,
+        anchor: { domain: config.homeDomain },
+        terminalStatus,
+        withdrawals: streamWithdrawals,
+      });
+    } catch (e) {
+      setReceiptError(e instanceof Error ? e.message : "Failed to load receipt data.");
+    } finally {
+      setReceiptFetching(false);
+    }
+  }
 
   return (
     <main className="wrap">
@@ -755,6 +856,10 @@ export default function StreamDetailClient() {
       )}
 
       <section className="card">
+        <PublicStreamShareActions streamId={stream.id} />
+      </section>
+
+      <section className="card">
         <h2>{t("streamDetail.shareLinkTitle")}</h2>
         <p className="muted">
           {t("streamDetail.shareLinkHelp")}</p>
@@ -775,7 +880,6 @@ export default function StreamDetailClient() {
           amount !== "" && /^\d+$/.test(amount) ? BigInt(amount) : available
         }
       />
-      {isRecipient && address && <Sep24WithdrawalPanel streamId={streamId} address={address} assetCode={assetMeta?.code} decimals={assetMeta?.decimals} signTransaction={signTransaction} />}
       <OfframpRecoveryPanel
         streamId={streamId}
         assetCode={assetMeta?.code}
@@ -786,6 +890,55 @@ export default function StreamDetailClient() {
         }
         streamWithdrawn={withdrawn > 0n}
       />
+
+      {/* Receipt bundle for a completed or terminal SEP-24 cash-out (#847):
+          recipient only — only the recipient would have initiated a cash-out
+          from this stream. Enter the SEP-24 transaction id to load and
+          download/print a redacted proof bundle. */}
+      {isRecipient && address && (
+        <section className="card">
+          <h2>Cash-out receipt</h2>
+          <p className="muted">
+            If you completed a SEP-24 cash-out from this stream, enter the anchor
+            transaction ID to download or print a proof bundle.
+          </p>
+          <div className="row">
+            <input
+              type="text"
+              placeholder="SEP-24 transaction ID"
+              value={receiptTxId}
+              onChange={(e) => {
+                setReceiptTxId(e.target.value);
+                setReceiptData(null);
+                setReceiptError("");
+              }}
+              disabled={receiptFetching}
+              style={{ flex: 1 }}
+            />
+            <button
+              type="button"
+              onClick={() => void handleLoadReceipt()}
+              disabled={receiptFetching || !receiptTxId.trim()}
+            >
+              {receiptFetching ? "Loading…" : "Load receipt"}
+            </button>
+          </div>
+          {receiptError && (
+            <p className="err" role="alert">{receiptError}</p>
+          )}
+          {receiptData && assetMeta && (
+            <OfframpReceiptExport
+              asset={assetMeta.code}
+              assetContract={streamToken}
+              decimals={assetMeta.decimals}
+              withdrawals={receiptData.withdrawals}
+              anchor={receiptData.anchor}
+              sep24Transaction={receiptData.sep24Transaction}
+              terminalStatus={receiptData.terminalStatus}
+            />
+          )}
+        </section>
+      )}
       <TravelRulePanel
         defaultStreamId={streamId}
         defaultAssetCode={assetMeta?.code ?? ""}

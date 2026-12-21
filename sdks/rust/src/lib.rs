@@ -3,8 +3,10 @@
 //! This crate is generated from [`sdks/spec/streampay.spec.json`] by
 //! `sdks/generator/emit_rust.py`. It exposes the contract's read operations,
 //! their typed arguments and return values, and the canonical contract error
-//! enum. Writes are deliberately out of scope: there is no transaction
-//! building, signing or submission code here.
+//! enum. There is no transaction building, signing or submission code here;
+//! write paths are caller-supplied submitters wrapped by the hand-written
+//! [`idempotency`] executor, which owns the client-side idempotency-key
+//! lifecycle (issue #821) so retries cannot duplicate a write.
 //!
 //! [`ReadClient`] is transport-agnostic. Implement [`ReadTransport`] over a
 //! Soroban RPC `simulateTransaction` call (or over a fixed map in tests), and
@@ -37,22 +39,40 @@
 //! Decoders and request builders are also exported individually
 //! (`decode_get_stream_result`, `get_stream_args`, …) for callers that already
 //! have an `ScVal` result and do not want a client wrapper.
+//!
+//! [`create_stream::CreateStreamBuilder`] is the hand-written, locally
+//! validating builder for the spec's `create_stream` arguments. It produces
+//! [`create_stream::CreateStreamArgs`], which encodes to the seven contract
+//! arguments in spec order; the typed builder is compile-time safe about
+//! required fields and returns every rule violation in one error.
 
 #![forbid(unsafe_code)]
 
 use stellar_strkey::{ed25519, Strkey};
 use stellar_xdr::{AccountId, ContractId, Hash, PublicKey, ScAddress, ScError, ScVal, Uint256};
 
+pub mod create_stream;
 pub mod error_taxonomy;
 mod generated;
+pub mod idempotency;
 pub mod subscription;
 pub mod vectors;
 
+pub use create_stream::{
+    CreateStreamArgs, CreateStreamBuilder, CreateStreamValidationError,
+    CreateStreamValidationErrors, ReadyCreateStreamBuilder, CREATE_STREAM,
+};
 pub use error_taxonomy::{
     classify_contract_error, synthetic_taxonomy, ErrorCategory, ErrorTaxonomy,
 };
 
 pub use generated::*;
+pub use idempotency::{
+    generate_idempotency_key, idempotency_scope, params_fingerprint, validate_idempotency_key,
+    FileIdempotencyStore, IdempotencyError, IdempotencyRecord, IdempotencyStore,
+    InMemoryIdempotencyStore, RecordState, RetryPolicy, WriteAttempt, WriteError, WriteExecutor,
+    WriteFailure, WriteOutcome, WriteRequest, WriteTransport, DEFAULT_DEDUPE_WINDOW_SECONDS,
+};
 
 /// Simulates one read-only contract invocation and returns the result `ScVal`.
 ///

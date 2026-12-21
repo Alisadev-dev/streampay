@@ -10,9 +10,11 @@ import {
 } from "@/lib/stellar";
 import {
   readApprovedTemplateAction,
+  readLatestTemplateVersionAction,
   readMultisigConfigAction,
   readStreamPolicyAction,
 } from "@/app/actions";
+import type { ApprovedTemplateView } from "@/lib/stellar-read";
 import {
   durationSecondsToDaysString,
   formatDuration,
@@ -26,8 +28,40 @@ import { ConnectedTrustlineAssistant } from "@/components/TrustlineAssistant";
 import type { StreamPolicyView } from "@/lib/stream-types";
 import { useLocale } from "@/lib/i18n/provider";
 import { parseTokenAmount } from "@/lib/i18n/amounts";
+import { describeParseFailure } from "@/lib/i18n/parse-error";
+import { checkSalaryBands, isSubmitBlockedByBands, type SalaryBand } from "@/lib/stream-validation";
+import { loadSalaryBands } from "@/lib/payroll/storage";
+import SalaryBandWarnings, { type BandCheckRow } from "@/components/SalaryBandWarnings";
 import { durationSecondsFromDays } from "@/lib/duration";
+import {
+  clearStreamCreationDraft,
+  loadStreamCreationDraft,
+  saveStreamCreationDraft,
+  streamDraftStorageKey,
+} from "@/lib/stream-draft";
 import RecipientBookPicker from "@/components/RecipientBookPicker";
+import { useOptionalWallet } from "@/lib/wallet-context";
+import {
+  recordTemplateRecent,
+  toggleFavouriteTemplate,
+} from "@/lib/templates/personal-library";
+import PersonalTemplateLibrary, {
+  type SelectedLibraryTemplate,
+} from "@/components/PersonalTemplateLibrary";
+import {
+  currentNetworkLabel,
+  createPreset,
+  deletePreset,
+  duplicatePreset,
+  groupPresetsByOrganisation,
+  loadPresets,
+  presetToFormValues,
+  renamePreset,
+  MAX_ORGANISATION_LABEL_LENGTH,
+  MAX_PRESET_NAME_LENGTH,
+  type PresetScope,
+  type TemplatePreset,
+} from "@/lib/templates/presets";
 import {
   durationSeconds,
   mapCreationErrorToField,
@@ -42,6 +76,14 @@ import {
 
 /** Asset choices on the create form: native XLM, or a token contract id. */
 type AssetChoice = "native" | "contract";
+const DEFAULT_ARGS: StreamArgs = {
+  token: "",
+  recipient: "",
+  deposit: "1000000000",
+  days: "30",
+  cancelable: true,
+};
+const DRAFT_SAVE_DELAY_MS = 400;
 
 /**
  * Signer requirements of a contract address, read once per address: `null`
@@ -78,6 +120,9 @@ export default function StreamForm({
   submitting = false,
   sender,
   presetRequest = null,
+  showTemplateLibrary = false,
+  checkLatestVersion = readLatestTemplateVersionAction,
+  fetchApprovedTemplate = readApprovedTemplateAction,
 }: {
   onCreate: (args: StreamArgs) => Promise<void>;
   /**
@@ -115,6 +160,14 @@ export default function StreamForm({
    * nonce lets the same preset be applied again.
    */
   presetRequest?: { nonce: number; days: string; cancelable: boolean } | null;
+  /** Show the personal template library panel above the creation form. */
+  showTemplateLibrary?: boolean;
+  /** Optional injectable template readers for testing. */
+  checkLatestVersion?: (templateId: number) => Promise<number | null>;
+  fetchApprovedTemplate?: (
+    templateId: number,
+    version: number
+  ) => Promise<ApprovedTemplateView | null>;
 }) {
   const locked = templateHandoff !== null;
   const lockedDays = templateHandoff
@@ -146,13 +199,124 @@ export default function StreamForm({
     recipientRef.current?.focus();
   }, [presetRequest]);
   const [policy, setPolicy] = useState<StreamPolicyView | null>(null);
+  const [policyError, setPolicyError] = useState<string | null>(null);
+  const [bands, setBands] = useState<SalaryBand[]>([]);
+  const [bandRole, setBandRole] = useState("");
+  const [bandAck, setBandAck] = useState(false);
+  const [bandError, setBandError] = useState<string | null>(null);
   // Per-field messages, shown at the field (and announced via role="alert").
   // Empty until a field is blurred or submit is attempted, so the resting
   // render is unchanged. `formError` is only for rejections no field can fix.
   const [fieldErrors, setFieldErrors] = useState<Partial<Record<StreamFormField, string>>>({});
   const [formError, setFormError] = useState<string | null>(null);
+  const [draftRestored, setDraftRestored] = useState(false);
+  const [draftDirty, setDraftDirty] = useState(false);
+  const [readySender, setReadySender] = useState<string | null>(null);
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const suppressAutosave = useRef(false);
+  const [activeTemplate, setActiveTemplate] = useState<{
+    templateId: number;
+    version: number;
+    token: string;
+  } | null>(null);
+
+  const wallet = useOptionalWallet();
+  const effectiveAddress = sender ?? wallet?.address ?? null;
+  const effectiveNetwork = wallet?.network ?? null;
+  const [useOracle, setUseOracle] = useState(false);
+  const [assetUnverified, setAssetUnverified] = useState(false);
+
+  // Local template parameter presets (#859), scoped to wallet + network.
+  const presetScope: PresetScope | null = useMemo(
+    () => (sender ? { wallet: sender, network: currentNetworkLabel() } : null),
+    [sender]
+  );
+  const [presets, setPresets] = useState<TemplatePreset[]>([]);
+  const [presetOrgFilter, setPresetOrgFilter] = useState("");
+  const [presetName, setPresetName] = useState("");
+  const [presetOrg, setPresetOrg] = useState("");
+  const [presetMessage, setPresetMessage] = useState<string | null>(null);
+  const [presetError, setPresetError] = useState<string | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+
+  useEffect(() => {
+    // Re-scope presets when the connected wallet/network changes.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setPresets(presetScope ? loadPresets(presetScope) : []);
+  }, [presetScope]);
 
   const { t, locale, formatToken } = useLocale();
+
+  useEffect(() => {
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    suppressAutosave.current = true;
+    setArgs(DEFAULT_ARGS);
+    setAsset("native");
+    setDraftRestored(false);
+    setDraftDirty(false);
+
+    if (!sender) {
+      setReadySender("");
+      return;
+    }
+
+    const draft = loadStreamCreationDraft(sender);
+    if (draft) {
+      setAsset(draft.asset);
+      setArgs(draft.args);
+      setDraftRestored(true);
+    }
+    suppressAutosave.current = false;
+    setReadySender(sender);
+  }, [sender]);
+
+  useEffect(() => {
+    if (!sender || readySender !== sender || !draftDirty || suppressAutosave.current) {
+      return;
+    }
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => {
+      saveStreamCreationDraft(sender, asset, args);
+      saveTimer.current = null;
+    }, DRAFT_SAVE_DELAY_MS);
+    return () => {
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+    };
+  }, [sender, readySender, draftDirty, asset, args]);
+
+  useEffect(() => {
+    if (!sender || readySender !== sender) return;
+    const key = streamDraftStorageKey(sender);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== key) return;
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+      if (event.newValue === null) {
+        suppressAutosave.current = true;
+        setArgs(DEFAULT_ARGS);
+        setAsset("native");
+        setDraftRestored(false);
+        setDraftDirty(false);
+        return;
+      }
+      const draft = loadStreamCreationDraft(sender);
+      if (!draft) {
+        suppressAutosave.current = true;
+        setDraftRestored(false);
+        setDraftDirty(false);
+        return;
+      }
+      suppressAutosave.current = false;
+      setAsset(draft.asset);
+      setArgs(draft.args);
+      setDraftRestored(true);
+      setDraftDirty(false);
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [sender, readySender]);
 
   // Multisig detection (issue #50): explain signer requirements for a
   // contract sender or recipient. The streaming contract itself treats them
@@ -178,15 +342,82 @@ export default function StreamForm({
       ? { code: "XLM", decimals: 7 }
       : contractMeta ?? { code: "TOKEN", decimals: 7 };
 
-  // Load asset meta for contract token choices
+  // Salary bands are optional local guardrails; empty list means no band UI.
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setBands(loadSalaryBands());
+  }, []);
+
+  const roleOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const roles: string[] = [];
+    for (const band of bands) {
+      if (band.asset.trim().toUpperCase() !== assetMeta.code.toUpperCase()) continue;
+      if (!seen.has(band.role)) {
+        seen.add(band.role);
+        roles.push(band.role);
+      }
+    }
+    return roles;
+  }, [bands, assetMeta.code]);
+  const activeBandRole = roleOptions.includes(bandRole)
+    ? bandRole
+    : (roleOptions[0] ?? "");
+
+  const durationDays = parseFloat(args.days || "0");
+  const streamDurationSeconds = Number.isFinite(durationDays)
+    ? Math.floor(durationDays * 86400)
+    : 0;
+
+  const bandChecks = useMemo<BandCheckRow[]>(() => {
+    if (
+      bands.length === 0 ||
+      !depositParse.ok ||
+      depositVal <= 0n ||
+      streamDurationSeconds <= 0
+    ) {
+      return [];
+    }
+    const ratePerSecond = depositVal / BigInt(streamDurationSeconds);
+    return [
+      {
+        check: checkSalaryBands({
+          asset: assetMeta.code,
+          decimals: assetMeta.decimals,
+          ratePerSecond,
+          role: activeBandRole || undefined,
+          bands,
+        }),
+      },
+    ];
+  }, [
+    bands,
+    depositParse.ok,
+    depositVal,
+    streamDurationSeconds,
+    assetMeta.code,
+    assetMeta.decimals,
+    activeBandRole,
+  ]);
+
+  // Load asset meta for contract token choices. When the contract cannot be
+  // resolved, the preset still applies and the asset is shown as unverified.
   useEffect(() => {
     let active = true;
     if (asset === "contract") {
       const token = args.token.trim();
       if (token) {
-        fetchAssetMeta(token).then((meta) => {
-          if (active) setContractMeta(meta);
-        });
+        fetchAssetMeta(token)
+          .then((meta) => {
+            if (!active) return;
+            setContractMeta(meta);
+            setAssetUnverified(meta.code === "TOKEN" || meta.code.includes("…"));
+          })
+          .catch(() => {
+            if (!active) return;
+            setContractMeta(null);
+            setAssetUnverified(true);
+          });
       }
     }
     return () => {
@@ -214,6 +445,11 @@ export default function StreamForm({
 
   // Stable IDs for ARIA associations (WCAG 1.3.1 / 4.1.2)
   const formId = useId();
+  const presetFilterId = `${formId}-preset-filter`;
+  const presetPickerId = `${formId}-preset-picker`;
+  const presetNameId = `${formId}-preset-name`;
+  const presetOrgId = `${formId}-preset-org`;
+  const oracleId = `${formId}-oracle`;
   const assetId = `${formId}-asset`;
   const tokenId = `${formId}-token`;
   const tokenHintId = `${formId}-token-hint`;
@@ -286,6 +522,9 @@ export default function StreamForm({
   const set =
     (k: keyof StreamArgs) =>
     (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
+      setPolicyError(null);
+      setBandError(null);
+      setBandAck(false);
       const next: StreamArgs = {
         ...args,
         [k]:
@@ -293,8 +532,14 @@ export default function StreamForm({
             ? (e.target as HTMLSelectElement).value === "yes"
             : e.target.value,
       };
+      suppressAutosave.current = false;
+      setDraftDirty(true);
       setArgs(next);
       setFormError(null);
+      if (k === "token") {
+        setContractMeta(null);
+        setAssetUnverified(false);
+      }
       // A field already showing an error re-validates as it is fixed; a
       // clean field stays silent while typing so nothing flashes mid-word.
       const field = fieldForKey(k);
@@ -303,10 +548,135 @@ export default function StreamForm({
       }
     };
 
+  const presetGroups = useMemo(() => groupPresetsByOrganisation(presets), [presets]);
+  const visiblePresetGroups = presetOrgFilter
+    ? presetGroups.filter((g) => g.organisation === presetOrgFilter)
+    : presetGroups;
+
+  const applyPreset = (preset: TemplatePreset) => {
+    const applied = presetToFormValues(preset);
+    const nextArgs: StreamArgs = {
+      ...args,
+      token: applied.asset === "native" ? "" : applied.token,
+      deposit: applied.deposit,
+      days: applied.days,
+      cancelable: applied.cancelable,
+    };
+    setAsset(applied.asset);
+    setContractMeta(null);
+    setAssetUnverified(false);
+    setArgs(nextArgs);
+    setUseOracle(applied.useOracle);
+    setFormError(null);
+    // Run the existing validation immediately so a preset outside the current
+    // policy/template bounds shows the normal field errors. Never auto-submit.
+    const issues = validateStreamForm(
+      {
+        asset: applied.asset,
+        token: applied.asset === "contract" ? applied.token : "native",
+        recipient: args.recipient,
+        deposit: applied.deposit,
+        days: applied.days,
+      },
+      validationOptions(policy)
+    );
+    setFieldErrors((prev) => {
+      const next = { ...prev };
+      for (const field of ["token", "deposit", "duration"] as const) delete next[field];
+      for (const issue of issues) {
+        if (issue.field === "token" || issue.field === "deposit" || issue.field === "duration") {
+          next[issue.field] = issue.message;
+        }
+      }
+      return next;
+    });
+    setPresetError(null);
+    setPresetMessage(`Applied preset "${preset.name}".`);
+  };
+
+  const savePresetFromForm = () => {
+    if (!presetScope) return;
+    let durationSecondsValue: bigint;
+    try {
+      durationSecondsValue = durationSecondsFromDays(args.days);
+    } catch {
+      setPresetMessage(null);
+      setPresetError("Enter a valid duration before saving a preset.");
+      return;
+    }
+    const depositText = depositParse.ok ? depositParse.value.toString() : args.deposit.trim();
+    const result = createPreset(presetScope, {
+      name: presetName,
+      organisation: presetOrg,
+      token: asset === "native" ? NATIVE_XLM : args.token.trim(),
+      duration: durationSecondsValue.toString(),
+      cancelable: args.cancelable,
+      useOracle,
+      minDeposit: depositText,
+      maxDeposit: depositText,
+    });
+    setPresets(result.presets);
+    if (!result.ok) {
+      setPresetMessage(null);
+      setPresetError(result.error.message);
+      return;
+    }
+    setPresetError(null);
+    setPresetMessage(`Saved preset "${result.preset.name}".`);
+    setPresetName("");
+  };
+
+  const handleRenamePreset = (id: string) => {
+    if (!presetScope) return;
+    const result = renamePreset(presetScope, id, renameValue);
+    setPresets(result.presets);
+    if (!result.ok) {
+      setPresetMessage(null);
+      setPresetError(result.error.message);
+      return;
+    }
+    setRenamingId(null);
+    setRenameValue("");
+    setPresetError(null);
+    setPresetMessage(`Renamed preset to "${result.preset.name}".`);
+  };
+
+  const handleDuplicatePreset = (id: string) => {
+    if (!presetScope) return;
+    const result = duplicatePreset(presetScope, id);
+    setPresets(result.presets);
+    if (!result.ok) {
+      setPresetMessage(null);
+      setPresetError(result.error.message);
+      return;
+    }
+    setPresetError(null);
+    setPresetMessage(`Duplicated preset as "${result.preset.name}".`);
+  };
+
+  const handleDeletePreset = (id: string) => {
+    if (!presetScope) return;
+    const result = deletePreset(presetScope, id);
+    setPresets(result.presets);
+    if (!result.ok) {
+      setPresetMessage(null);
+      setPresetError(result.error?.message ?? "Preset not found.");
+      return;
+    }
+    if (renamingId === id) setRenamingId(null);
+    setPresetError(null);
+    setPresetMessage("Preset deleted.");
+  };
+
+  const presetErrorGuard = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Enter") event.preventDefault();
+  };
   // Picking an address-book entry only fills the field: the same validation,
   // multisig hints and submit confirmation apply as when it is typed.
   const selectRecipient = (recipient: string) => {
     const next: StreamArgs = { ...args, recipient };
+    suppressAutosave.current = false;
+    setDraftDirty(true);
     setArgs(next);
     setFormError(null);
     if (fieldErrors.recipient) {
@@ -316,6 +686,27 @@ export default function StreamForm({
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
+    setPolicyError(null);
+    setBandError(null);
+
+    if (!depositParse.ok) {
+      const invalidFields = validateStreamForm(
+        { asset, token: args.token, recipient: args.recipient, deposit: args.deposit, days: args.days },
+        validationOptions(policy)
+      );
+      setFieldErrors({
+        ...Object.fromEntries(invalidFields.map((issue) => [issue.field, issue.message])),
+        deposit: describeParseFailure(t, depositParse.reason, {
+          input: args.deposit,
+          locale,
+          decimals: 0,
+        }),
+      });
+      setPolicyError(null);
+      setFormError(null);
+      return;
+    }
+    setPolicyError(null);
     setFormError(null);
 
     const issues = validateStreamForm(
@@ -354,9 +745,16 @@ export default function StreamForm({
         return;
       }
     }
+    if (isSubmitBlockedByBands(bandChecks.map((row) => row.check), bandAck)) {
+      setBandError("Acknowledge the salary-band warning to continue.");
+      return;
+    }
 
     setBusy(true);
     try {
+      if (activeTemplate && effectiveAddress) {
+        recordTemplateRecent(effectiveAddress, activeTemplate, effectiveNetwork);
+      }
       if (templateHandoff && onCreateFromTemplate) {
         // Params are untrusted: re-read the pinned template immediately
         // before signing and block on any drift, a missing/deprecated
@@ -396,6 +794,11 @@ export default function StreamForm({
         deposit: depositParse.value.toString(),
         token: asset === "native" ? NATIVE_XLM : args.token.trim(),
       });
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+      if (sender) clearStreamCreationDraft(sender);
+      setDraftRestored(false);
+      setDraftDirty(false);
     } catch (err) {
       // A rejection after submit maps back to the field that can fix it; only
       // rejections no field can fix stay form-level.
@@ -423,21 +826,319 @@ export default function StreamForm({
     }
   }
 
+  const changeAsset = (value: string) => {
+    suppressAutosave.current = false;
+    setDraftDirty(true);
+    setAsset(value as AssetChoice);
+  };
+
+  const discardDraft = () => {
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = null;
+    if (sender) clearStreamCreationDraft(sender);
+    suppressAutosave.current = true;
+    setDraftRestored(false);
+    setDraftDirty(false);
+    setArgs(DEFAULT_ARGS);
+    setAsset("native");
+    setFieldErrors({});
+    setFormError(null);
+  };
+
+  function handleSelectTemplate(selection: SelectedLibraryTemplate) {
+    setActiveTemplate({
+      templateId: selection.templateId,
+      version: selection.version,
+      token: selection.token,
+    });
+    const isNative =
+      selection.token === NATIVE_XLM || selection.token === tokenContractId(NATIVE_XLM);
+    setAsset(isNative ? "native" : "contract");
+    setArgs((prev) => {
+      const next: StreamArgs = {
+        ...prev,
+        token: isNative ? "" : selection.token,
+      };
+      if (selection.approved) {
+        const exactDays = Number(selection.approved.durationSeconds) / 86400;
+        if (Number.isFinite(exactDays) && exactDays > 0) {
+          next.days = String(exactDays);
+        }
+        next.cancelable = selection.approved.cancelable;
+        // `args.deposit` is in smallest token units (decimals: 0), matching `minDeposit`
+        next.deposit = selection.approved.minDeposit;
+      }
+      return next;
+    });
+    setFormError(null);
+  }
+
+  // Support deep-linking from `/settings` (`/?templateId=...&version=...`)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const idParam = params.get("templateId");
+    const verParam = params.get("version");
+    if (!idParam || !verParam) return;
+    const templateId = Number(idParam);
+    const version = Number(verParam);
+    if (!Number.isInteger(templateId) || templateId < 0 || !Number.isInteger(version) || version < 1) {
+      return;
+    }
+    let active = true;
+    void fetchApprovedTemplate(templateId, version).then((approved) => {
+      if (!active || !approved) return;
+      if (effectiveAddress) {
+        recordTemplateRecent(
+          effectiveAddress,
+          { templateId: approved.id, version: approved.version, token: approved.token },
+          effectiveNetwork
+        );
+      }
+      handleSelectTemplate({
+        templateId: approved.id,
+        version: approved.version,
+        token: approved.token,
+        approved,
+      });
+    });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fetchApprovedTemplate]);
+
   return (
-    <form
-      className="card"
-      onSubmit={submit}
-      aria-labelledby={`${formId}-heading`}
-      aria-describedby={formDescId}
-      noValidate
-    >
-      <h2 id={`${formId}-heading`}>{t("form.heading")}</h2>
+    <>
+      {showTemplateLibrary ? (
+        <PersonalTemplateLibrary
+          address={effectiveAddress}
+          network={effectiveNetwork}
+          onSelectTemplate={handleSelectTemplate}
+          checkLatestVersion={checkLatestVersion}
+          fetchApprovedTemplate={fetchApprovedTemplate}
+        />
+      ) : null}
+      <form
+        className="card"
+        onSubmit={submit}
+        aria-labelledby={`${formId}-heading`}
+        aria-describedby={formDescId}
+        noValidate
+      >
+        {activeTemplate ? (
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+            <h2 id={`${formId}-heading`} style={{ margin: 0 }}>{t("form.heading")}</h2>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <span className="badge-pill" style={{ background: "var(--surface-subtle)", color: "var(--text)" }}>
+                {/* // i18n-ignore: personal template library UI labels */}
+                Template #{activeTemplate.templateId} v{activeTemplate.version}
+              </span>
+              {effectiveAddress ? (
+                <button
+                  type="button"
+                  className="page-btn"
+                  style={{ margin: 0, padding: "2px 8px", fontSize: 12 }}
+                  onClick={() =>
+                    toggleFavouriteTemplate(effectiveAddress, activeTemplate, effectiveNetwork)
+                  }
+                >
+                  {/* // i18n-ignore: personal template library UI labels */}
+                  ★ Pin / Unpin
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : (
+          <h2 id={`${formId}-heading`}>{t("form.heading")}</h2>
+        )}
+        {draftRestored && (
+          <p className="muted" role="status">
+            {t("form.draftRestored")}{" "}
+            <button type="button" onClick={discardDraft} disabled={busy}>
+              {t("form.discardDraft")}
+            </button>
+          </p>
+        )}
 
       {/* Invisible form-level description for SR context */}
       <p id={formDescId} className="sr-only">
         {t("form.srDescription")}
       </p>
 
+      {/* Local template parameter presets (#859): only shown for a connected
+          wallet. Organisation labels are local-only, never shared. */}
+      {presetScope && (
+        <div className="card" aria-label={t("presets.title")} style={{ marginBottom: "1rem" }}>
+          <h3>{t("presets.title")}</h3>
+          <p className="muted" style={{ fontSize: "0.85rem" }}>
+            {t("presets.description")}
+          </p>
+
+          {presetGroups.length > 0 ? (
+            <div className="row">
+              <div>
+                <label htmlFor={presetFilterId}>{t("presets.organisation")}</label>
+                <select
+                  id={presetFilterId}
+                  value={presetOrgFilter}
+                  onChange={(e) => setPresetOrgFilter(e.target.value)}
+                  disabled={busy}
+                >
+                  <option value="">{t("presets.allOrganisations")}</option>
+                  {presetGroups.map((group) => (
+                    <option key={group.organisation} value={group.organisation}>
+                      {group.organisation}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label htmlFor={presetPickerId}>{t("presets.applyPreset")}</label>
+                <select
+                  id={presetPickerId}
+                  value=""
+                  onChange={(e) => {
+                    const chosen = presets.find((p) => p.id === e.target.value);
+                    if (chosen) applyPreset(chosen);
+                  }}
+                  disabled={busy}
+                >
+                  <option value="">{t("presets.choose")}</option>
+                  {visiblePresetGroups.map((group) => (
+                    <optgroup key={group.organisation} label={group.organisation}>
+                      {group.presets.map((preset) => (
+                        <option key={preset.id} value={preset.id}>
+                          {preset.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </select>
+              </div>
+            </div>
+          ) : (
+            <p className="muted">{t("presets.empty")}</p>
+          )}
+
+          {visiblePresetGroups.length > 0 && (
+            <ul style={{ listStyle: "none", padding: 0, margin: "0.75rem 0" }}>
+              {visiblePresetGroups.map((group) => (
+                <li key={group.organisation}>
+                  <strong>{group.organisation}</strong>
+                  <ul style={{ listStyle: "none", paddingLeft: "0.75rem" }}>
+                    {group.presets.map((preset) => (
+                      <li key={preset.id} style={{ margin: "0.35rem 0" }}>
+                        {renamingId === preset.id ? (
+                          <span>
+                            <input
+                              type="text"
+                              aria-label={`${t("presets.rename")} ${preset.name}`}
+                              value={renameValue}
+                              maxLength={MAX_PRESET_NAME_LENGTH}
+                              onChange={(e) => setRenameValue(e.target.value)}
+                              onKeyDown={presetErrorGuard}
+                              disabled={busy}
+                            />
+                            <button type="button" onClick={() => handleRenamePreset(preset.id)} disabled={busy}>
+                              {t("presets.saveName")}
+                            </button>
+                            <button type="button" onClick={() => setRenamingId(null)} disabled={busy}>
+                              {t("presets.cancel")}
+                            </button>
+                          </span>
+                        ) : (
+                          <span>
+                            <span>{preset.name}</span>{" "}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                applyPreset(preset)
+                              }
+                              disabled={busy}
+                            >
+                              {t("presets.apply")}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRenamingId(preset.id);
+                                setRenameValue(preset.name);
+                              }}
+                              disabled={busy}
+                            >
+                              {t("presets.rename")}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDuplicatePreset(preset.id)}
+                              disabled={busy}
+                            >
+                              {t("presets.duplicate")}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeletePreset(preset.id)}
+                              disabled={busy}
+                            >
+                              {t("presets.delete")}
+                            </button>
+                          </span>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <div className="row">
+                        <div>
+              <label htmlFor={presetNameId}>{t("presets.name")}</label>
+              <input
+                id={presetNameId}
+                type="text"
+                value={presetName}
+                maxLength={MAX_PRESET_NAME_LENGTH}
+                placeholder={t("presets.namePlaceholder")}
+                onChange={(e) => setPresetName(e.target.value)}
+                onKeyDown={presetErrorGuard}
+                disabled={busy}
+              />
+            </div>
+            <div>
+              <label htmlFor={presetOrgId}>{t("presets.organisationLabel")}</label>
+              <input
+                id={presetOrgId}
+                type="text"
+                value={presetOrg}
+                maxLength={MAX_ORGANISATION_LABEL_LENGTH}
+                placeholder={t("presets.organisationPlaceholder")}
+                onChange={(e) => setPresetOrg(e.target.value)}
+                onKeyDown={presetErrorGuard}
+                disabled={busy}
+              />
+            </div>
+            <div>
+              <button type="button" onClick={savePresetFromForm} disabled={busy}>
+                {t("presets.save")}
+              </button>
+            </div>
+          </div>
+
+          {presetError && (
+            <div role="alert" className="err">
+              {presetError}
+            </div>
+          )}
+          {presetMessage && (
+            <div role="status" className="muted">
+              {presetMessage}
+            </div>
+          )}
+        </div>
+      )}
       {templateHandoff && (
         <section
           aria-label={galleryCopy.checkoutHeading(
@@ -475,7 +1176,13 @@ export default function StreamForm({
           <select
             id={assetId}
             value={asset}
-            onChange={(e) => setAsset(e.target.value as AssetChoice)}
+            onChange={(e) => {
+              setAsset(e.target.value as AssetChoice);
+              setBandAck(false);
+              setBandError(null);
+              setContractMeta(null);
+              setAssetUnverified(false);
+            }}
             disabled={busy || locked}
             required
           >
@@ -533,6 +1240,7 @@ export default function StreamForm({
             id={recipientId}
             type="text"
             required
+            // i18n-ignore: salary-band guardrail UI
             placeholder="G… / C…"
             value={args.recipient}
             onChange={set("recipient")}
@@ -591,6 +1299,12 @@ export default function StreamForm({
       {asset === "native" && (
         <p className="muted mono" style={{ wordBreak: "break-all" }}>
           {t("form.nativeContractNote", { contractId: tokenContractId(NATIVE_XLM) })}
+        </p>
+      )}
+
+      {asset === "contract" && assetUnverified && (
+        <p className="muted" role="status">
+          {t("presets.unverifiedAsset")}
         </p>
       )}
 
@@ -772,8 +1486,53 @@ export default function StreamForm({
         </p>
       )}
 
+      {bands.length > 0 && roleOptions.length > 0 && (
+        <div className="row">
+          <div>
+            // i18n-ignore: salary-band guardrail UI
+            <label htmlFor={`${formId}-band-role`}>Salary band role / team</label>
+            <select
+              id={`${formId}-band-role`}
+              value={activeBandRole}
+              onChange={(e) => {
+                setBandRole(e.target.value);
+                setBandAck(false);
+                setBandError(null);
+              }}
+            >
+              {roleOptions.map((role) => (
+                <option key={role} value={role}>
+                  {role}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      )}
+
+      <SalaryBandWarnings
+        rows={bandChecks}
+        acknowledged={bandAck}
+        onAcknowledgeChange={(next) => {
+          setBandAck(next);
+          setBandError(null);
+        }}
+      />
+
+      {bandError && (
+        <div role="alert" className="text-[var(--status-danger)] mb-4 text-sm">
+          {bandError}
+        </div>
+      )}
+
+      {policyError && (
+        <div role="alert" className="text-[var(--status-danger)] mb-4 text-sm">
+          {policyError}
+        </div>
+      )}
+
       {formError && (
-        <div role="alert" style={{ color: "var(--status-danger)", marginBottom: "1rem", fontSize: "0.9rem" }}>
+        <div role="alert" className="err mb-4 text-sm">
           {formError}
         </div>
       )}
@@ -786,6 +1545,7 @@ export default function StreamForm({
         )}
         {busy ? t("form.submitting") : t("form.submit")}
       </button>
-    </form>
+      </form>
+    </>
   );
 }

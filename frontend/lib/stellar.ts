@@ -31,6 +31,8 @@ import {
 import { sanitizeAddress } from "./privacy.ts";
 import {
   buildCancelStreamOperation,
+  buildPauseStreamOperation,
+  buildResumeStreamOperation,
   buildCreateStreamOperationForDays,
   buildInstantiateTemplateOperation,
   buildWithdrawManyOperation,
@@ -270,11 +272,16 @@ async function send<T>(
   return result;
 }
 
+export type TxStage = "signing" | "submitted";
+
+export type TxStageCallback = (stage: TxStage, txHash?: string) => void;
+
 async function sendWithTx<T>(
   source: string,
   operation: xdr.Operation,
   decode: (v: xdr.ScVal) => T,
-  signer: TxSigner
+  signer: TxSigner,
+  onStage?: TxStageCallback
 ): Promise<{ result: T; txHash: string }> {
   const server = new rpc.Server(RPC_URL);
   const account = await server.getAccount(source);
@@ -294,6 +301,7 @@ async function sendWithTx<T>(
   const ready = rpc.assembleTransaction(tx, simulated).build();
 
   // 2. Sign via the injected adapter (Freighter, Albedo, …).
+  onStage?.("signing");
   const signedTxXdr = await signer(ready.toXDR(), NETWORK);
   const signed = TransactionBuilder.fromXDR(signedTxXdr, NETWORK);
 
@@ -302,6 +310,7 @@ async function sendWithTx<T>(
   if (sent.status === "ERROR") {
     throw new Error(`Submit failed: ${JSON.stringify(sent.errorResult)}`);
   }
+  onStage?.("submitted", sent.hash);
 
   for (let i = 0; i < 30; i++) {
     await new Promise((r) => setTimeout(r, 1000));
@@ -607,6 +616,78 @@ export function decodeWithdrawManyEntries(v: xdr.ScVal): WithdrawManyEntry[] {
 const MAX_WITHDRAW_BATCH = 20;
 
 /**
+ * One page (<= MAX_PAGE_SIZE ids) of a recipient index, looping to the end of
+ * the index unless `pageBounds` limits the window. Used by the multi-transaction
+ * claim-all flow (#839), which plans chunks before the first signature.
+ */
+export async function listRecipientStreamIds(
+  recipient: string,
+  pageBounds?: { offset: number; limit: number }
+): Promise<{ ids: string[]; nextOffset: number | null }> {
+  const startOffset = pageBounds?.offset ?? 0;
+  const limit = pageBounds?.limit;
+  const ids: string[] = [];
+  let offset = startOffset;
+  for (;;) {
+    const remaining = limit === undefined ? MAX_PAGE_SIZE : limit - ids.length;
+    if (remaining <= 0) break;
+    const page = await readStreamIdsPage(
+      "recipient_streams",
+      recipient,
+      offset
+    );
+    const take = page.slice(0, remaining);
+    ids.push(...take);
+    offset += take.length;
+    if (page.length < MAX_PAGE_SIZE) break;
+  }
+  const exhausted = limit === undefined || ids.length < limit;
+  return {
+    ids,
+    nextOffset: exhausted ? null : startOffset + ids.length,
+  };
+}
+
+export interface WithdrawManyChunkResult {
+  txHash: string;
+  entries: WithdrawManyEntry[];
+}
+
+/**
+ * Settles one claim-all chunk (<= MAX_WITHDRAW_BATCH ids) through the admin
+ * contract's non-strict `withdraw_many`, reporting `signing` and `submitted`
+ * stages so the UI can show live per-chunk progress. Settlement semantics are
+ * identical to `withdrawAllFromStreams`: one transaction per chunk, per-entry
+ * skip codes, no cross-chunk atomicity.
+ */
+export async function claimWithdrawManyChunk(
+  recipient: string,
+  streamIds: string[],
+  signer: TxSigner,
+  options?: { onStage?: TxStageCallback }
+): Promise<WithdrawManyChunkResult> {
+  if (streamIds.length === 0) return { txHash: "", entries: [] };
+  if (streamIds.length > MAX_WITHDRAW_BATCH) {
+    throw new Error(
+      `A claim chunk covers at most ${MAX_WITHDRAW_BATCH} streams; got ${streamIds.length}.`
+    );
+  }
+  const { result, txHash } = await sendWithTx(
+    recipient,
+    buildWithdrawManyOperation(
+      configuredAdminContractId(),
+      recipient,
+      streamIds,
+      false
+    ),
+    (v) => decodeWithdrawManyEntries(v),
+    signer,
+    options?.onStage
+  );
+  return { txHash, entries: result };
+}
+
+/**
  * Claims all accrued funds across all streams for a recipient.
  *
  * The core `withdraw_all` entrypoint was cut in #441 (it is what pushed the
@@ -756,10 +837,31 @@ export async function prepareWithdrawMax(
 
 /** Freighter-signs a prepared envelope, returning the signed XDR. */
 export async function signPreparedIntent(xdr: string): Promise<string> {
-  const { signTransaction } = await import("@stellar/freighter-api");
-  const { signedTxXdr } = await signTransaction(xdr, {
+  const { getNetworkDetails, signTransaction } = await import(
+    "@stellar/freighter-api"
+  );
+  const {
+    defaultNetworkWarningStore,
+    evaluatePreSignGuard,
+    WrongNetworkError,
+  } = await import("./network.ts");
+  const guard = await evaluatePreSignGuard({
+    fetchNetwork: async () => {
+      const { networkPassphrase, error } = await getNetworkDetails();
+      return error ? { error } : { networkPassphrase };
+    },
+    warningStore: defaultNetworkWarningStore,
+  });
+  if (guard.outcome === "block") {
+    throw new WrongNetworkError(guard.mismatch, "freighter");
+  }
+  // @signing-scope purpose=prepared-intent-sign-transaction domain=none contract=caller-built-xdr amount=wallet-prompt expiry=tx-timebounds replay=account-sequence
+  const { signedTxXdr, error } = await signTransaction(xdr, {
     networkPassphrase: NETWORK,
   });
+  if (error) {
+    throw new Error(`Freighter signing failed: ${error.message}`);
+  }
   return signedTxXdr;
 }
 
@@ -947,6 +1049,34 @@ export async function cancelStream(
   await send(
     caller,
     buildCancelStreamOperation(CONTRACT_ID, caller, streamId),
+    () => undefined,
+    signer
+  );
+}
+
+/** Sender-only pause (existing contract path, reused by bulk pause). */
+export async function pauseStream(
+  caller: string,
+  streamId: string,
+  signer: TxSigner
+): Promise<void> {
+  await send(
+    caller,
+    buildPauseStreamOperation(CONTRACT_ID, caller, streamId),
+    () => undefined,
+    signer
+  );
+}
+
+/** Sender-only resume (existing contract path, reused by bulk resume). */
+export async function resumeStream(
+  caller: string,
+  streamId: string,
+  signer: TxSigner
+): Promise<void> {
+  await send(
+    caller,
+    buildResumeStreamOperation(CONTRACT_ID, caller, streamId),
     () => undefined,
     signer
   );
@@ -1143,6 +1273,11 @@ export async function fetchAssetMeta(token: string): Promise<AssetMeta> {
 export function clearAssetMetaCache(): void {
   assetMetaCache.clear();
   pendingMetaRequests.clear();
+  // Also invalidate the extended metadata cache (issue #864) so a network
+  // switch gets fresh extended facts (issuer, home domain, trustline status).
+  import("./asset-meta").then(({ clearExtendedAssetMetaCache }) => {
+    clearExtendedAssetMetaCache();
+  }).catch(() => {/* non-critical */});
 }
 
 /** Read-only view of one stream. */

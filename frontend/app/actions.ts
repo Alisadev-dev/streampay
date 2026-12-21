@@ -1,6 +1,10 @@
 "use server";
 
-import { readApprovedTemplate, readAssetPreflight } from "@/lib/stellar-read";
+import {
+  readApprovedTemplate,
+  readAssetPreflight,
+  readLatestTemplateVersion,
+} from "@/lib/stellar-read";
 
 import {
   fetchStreamIdsPage,
@@ -17,9 +21,16 @@ import {
   PaymentLinkData,
 } from "@/lib/payment-link";
 import type { StreamView } from "@/lib/stream-types";
+import { defaultDispatcher, dispatchPayrollFundingAlerts } from "@/lib/notifications";
+import type { FundingAlertNotification } from "@/lib/notifications/funding-alerts";
 
 export async function readStreamAction(streamId: string) {
   return readStream(streamId);
+}
+
+/** Sends deduped payroll funding shortfall alerts to opted-in operators (#857). */
+export async function notifyPayrollFundingAction(alerts: FundingAlertNotification[]) {
+  return dispatchPayrollFundingAlerts(defaultDispatcher, alerts);
 }
 
 export async function readAvailableAction(streamId: string) {
@@ -29,6 +40,11 @@ export async function readAvailableAction(streamId: string) {
 /** Fresh approved-template read for submit-time verification (#789); null fails closed. */
 export async function readApprovedTemplateAction(templateId: number, version: number) {
   return readApprovedTemplate(templateId, version);
+}
+
+/** Reads the latest approved version for a template id; null when RPC is unavailable. */
+export async function readLatestTemplateVersionAction(templateId: number) {
+  return readLatestTemplateVersion(templateId);
 }
 
 /** Real per-asset preflight (allowlist/balance/trustline); nulls fail closed (#796). */

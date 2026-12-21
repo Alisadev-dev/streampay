@@ -227,6 +227,18 @@ node scripts/anchor_offramp_demo.js
 
 ---
 
+## 7. Adding Recorded SEP-1 / SEP-24 Conformance Fixtures
+
+Offline conformance fixtures for the SEP-1 (`stellar.toml`) and SEP-24 parsers live under `frontend/lib/__fixtures__/offramp/` and are exercised by `frontend/lib/offramp/conformance.spec.ts`.
+
+To add a new recorded payload shape:
+1. Save the sanitized JSON or TOML file under `frontend/lib/__fixtures__/offramp/sep1/` or `sep24/`.
+2. **Sanitize before committing**:
+   - Replace real Stellar addresses with synthetic `GANCHOR...` / `GISSUER...` placeholders and never include `S...` secret seeds.
+   - Strip all auth tokens (`Bearer`, JWTs, `access_token`, `refresh_token`) and all KYC/bank-account keys (`kyc_status`, `iban`, `routing_number`, `bank_account`, `ssn`, etc.).
+   - Use `https://anchor.example.test/...` for valid URLs (or `http://...` only in explicit negative fixtures).
+3. Document the fixture's provenance (recorded vs. hand-authored from spec) in `frontend/lib/__fixtures__/offramp/README.md`.
+4. Add a conformance assertion in `frontend/lib/offramp/conformance.spec.ts` and run `npm test` in `frontend/`.
 ## 7. Runbook: Failure Taxonomy, Recovery States & Operator Guidance (#776)
 
 StreamPay is **anchor-agnostic** by design: there is no named anchor partner, no availability commitment, and no anchor-specific code path outside a generic SEP-1/24/38 client (`frontend/lib/anchor-live.ts`, recovery taxonomy in `frontend/lib/offramp.ts`). StreamPay never holds fiat, never collects or stores KYC/bank details, and never custodies funds in this flow.
@@ -251,3 +263,17 @@ StreamPay is **anchor-agnostic** by design: there is no named anchor partner, no
 ### UI Wiring
 
 `frontend/components/OfframpRecoveryPanel.tsx` is mounted on the stream detail page (`/stream/[id]`) with the real stream id, asset code, available amount, and withdrawn state. It registers the session in `OfframpSessionManager` (idempotent per stream + anchor transaction), records the Stellar payment submission once so retries cannot double-pay, reconciles refunds with tx-hash deduplication, and renders `classifyOfframpFailure` recovery states. Live anchor connection: set `NEXT_PUBLIC_ANCHOR_HOME_DOMAIN` to an anchor home domain and `frontend/lib/anchor-live.ts` discovers `TRANSFER_SERVER_SEP0024` / `ANCHOR_QUOTE_SERVER` from `https://<domain>/.well-known/stellar.toml` (top-level HTTPS endpoints only), polls `GET /transaction?id=` for SEP-24 status (terminal-status stop, stale data fails closed with `AnchorStaleError` instead of being presented as live), and fetches SEP-38 firm quotes via `POST /quote` (expired quotes rejected). SEP-38 `/quote` and SEP-24 `/transaction` normally require a SEP-10 JWT: the user pastes the token from their own anchor session into the panel (memory only, never stored or put in env); a 401 surfaces as an error, never simulated data. With no anchor configured, both panels show labelled user-entered fallback only. A wallet-signed SEP-10 challenge flow and a named live anchor partner remain operator choices, not code defaults.
+## 7. Not the Same as Path-Payment Claim Routing (#799)
+
+Converting withdrawn funds into a *different on-chain asset* is a separate
+feature from off-ramping to fiat: see
+[Path-payment claim routing](PATH_PAYMENT_CLAIM_ROUTING.md). In short, a
+path payment swaps through the Stellar DEX into an asset the recipient
+chooses, in one user-signed atomic transaction with a recipient-set
+minimum-received / maximum-sent bound — no anchor, no KYC, no custody, and
+failure leaves the funds in the source asset. An anchor off-ramp (this
+recipe) is the regulated fiat exit: SEP-10 authentication, SEP-24/SEP-6
+interactive KYC, and banking-rail settlement. The two compose — a recipient
+may convert on the DEX first and then off-ramp the resulting asset, or
+off-ramp the streamed asset directly — but neither substitutes for the
+other, and neither modifies the StreamPay contracts.
